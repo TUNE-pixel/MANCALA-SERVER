@@ -166,4 +166,7 @@ function handleRematch(player) {
         room.rematchVotes.clear();
 
         broadcastRoom(room, {
-            type: 'rematch_start
+            type: 'rematch_start',
+            board: room.board,
+            currentPlayer: room.currentPlayer
+        });
