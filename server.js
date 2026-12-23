@@ -80,6 +80,8 @@ function handleFindMatch(player, captureOnlyOnOwnSide = true) {
             player.roomId = roomId;
             player.playerNumber = 2;
 
+            console.log(`[MATCH] Phòng ${roomId} | P1: ${waitingPlayer.playerId.slice(0, 8)} vs P2: ${player.playerId.slice(0, 8)}`);
+
             sendToPlayer(room.p1Id, {
                 type: 'match_found',
                 roomId,
@@ -101,6 +103,7 @@ function handleFindMatch(player, captureOnlyOnOwnSide = true) {
     }
 
     waitingPlayerId = player.playerId;
+    console.log(`[QUEUE] Player ${player.playerId.slice(0, 8)} đang tìm trận...`);
     send(player.ws, { type: 'waiting' });
 }
 
@@ -163,143 +166,4 @@ function handleRematch(player) {
         room.rematchVotes.clear();
 
         broadcastRoom(room, {
-            type: 'rematch_start',
-            board: room.board,
-            currentPlayer: room.currentPlayer
-        });
-    } else {
-        const oppId = getOpponentId(room, player.playerId);
-        sendToPlayer(oppId, { type: 'opponent_status', status: 'wants_rematch' });
-    }
-}
-
-function handleLeaveRoom(player) {
-    if (waitingPlayerId === player.playerId) waitingPlayerId = null;
-
-    const room = rooms.get(player.roomId);
-    if (!room) return;
-
-    const oppId = getOpponentId(room, player.playerId);
-    sendToPlayer(oppId, { type: 'opponent_status', status: 'left' });
-    cleanupRoom(room.roomId);
-}
-
-function handleReconnect(newWs, msg) {
-    const existing = players.get(msg.playerId);
-    const room = rooms.get(msg.roomId);
-    if (!existing || !room) {
-        send(newWs, { type: 'error', message: 'Không tìm thấy phiên cũ để kết nối lại.' });
-        return null;
-    }
-
-    if (existing.disconnectTimer) {
-        clearTimeout(existing.disconnectTimer);
-        existing.disconnectTimer = null;
-    }
-
-    existing.ws = newWs;
-    newWs.isAlive = true;
-    send(newWs, {
-        type: 'reconnected',
-        roomId: room.roomId,
-        playerNumber: existing.playerNumber,
-        board: room.board,
-        currentPlayer: room.currentPlayer,
-        isGameOver: room.isGameOver,
-        winner: room.winner
-    });
-
-    const oppId = getOpponentId(room, existing.playerId);
-    sendToPlayer(oppId, { type: 'opponent_status', status: 'reconnected' });
-    return existing;
-}
-
-wss.on('connection', (ws) => {
-    ws.isAlive = true;
-    ws.on('pong', () => { ws.isAlive = true; });
-
-    // Cấp playerId mới mặc định
-    let currentPlayer = {
-        playerId: crypto.randomUUID(),
-        ws,
-        roomId: null,
-        playerNumber: 0,
-        disconnectTimer: null
-    };
-    players.set(currentPlayer.playerId, currentPlayer);
-    send(ws, { type: 'connected', playerId: currentPlayer.playerId });
-
-    ws.on('message', (raw) => {
-        let msg;
-        try {
-            msg = JSON.parse(raw.toString());
-        } catch {
-            send(ws, { type: 'error', message: 'JSON không hợp lệ.' });
-            return;
-        }
-
-        switch (msg.type) {
-            case 'reconnect': {
-                const restored = handleReconnect(ws, msg);
-                if (restored) {
-                    // Bỏ bản ghi playerId tạm vừa cấp lúc mới mở socket
-                    if (currentPlayer.playerId !== restored.playerId) {
-                        players.delete(currentPlayer.playerId);
-                    }
-                    currentPlayer = restored;
-                }
-                break;
-            }
-            case 'find_match':
-                handleFindMatch(currentPlayer, msg.captureOnlyOnOwnSide);
-                break;
-            case 'cancel_match':
-                if (waitingPlayerId === currentPlayer.playerId) waitingPlayerId = null;
-                break;
-            case 'make_move':
-                handleMakeMove(currentPlayer, msg);
-                break;
-            case 'rematch_request':
-                handleRematch(currentPlayer);
-                break;
-            case 'leave_room':
-                handleLeaveRoom(currentPlayer);
-                break;
-            default:
-                send(ws, { type: 'error', message: `Không hỗ trợ loại gói tin: ${msg.type}` });
-        }
-    });
-
-    ws.on('close', () => {
-        if (currentPlayer.ws !== ws) return; // Đã thay bằng socket reconnect mới
-        if (waitingPlayerId === currentPlayer.playerId) waitingPlayerId = null;
-
-        const room = rooms.get(currentPlayer.roomId);
-        if (!room) {
-            players.delete(currentPlayer.playerId);
-            return;
-        }
-
-        const oppId = getOpponentId(room, currentPlayer.playerId);
-        sendToPlayer(oppId, { type: 'opponent_status', status: 'reconnecting' });
-
-        currentPlayer.disconnectTimer = setTimeout(() => {
-            sendToPlayer(oppId, { type: 'opponent_status', status: 'left' });
-            cleanupRoom(room.roomId);
-            players.delete(currentPlayer.playerId);
-        }, DISCONNECT_GRACE_MS);
-    });
-});
-
-// Ping định kỳ để phát hiện máy rớt mạng đột ngột
-const heartbeat = setInterval(() => {
-    wss.clients.forEach((ws) => {
-        if (!ws.isAlive) return ws.terminate();
-        ws.isAlive = false;
-        ws.ping();
-    });
-}, HEARTBEAT_INTERVAL_MS);
-
-wss.on('close', () => clearInterval(heartbeat));
-
-console.log(`Mancala WebSocket Server đang chạy tại port ${PORT}`);
+            type: 'rematch_start
