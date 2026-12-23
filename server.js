@@ -9,7 +9,7 @@ const HEARTBEAT_INTERVAL_MS = 15000;
 const wss = new WebSocketServer({ port: PORT });
 
 // Quản lý phiên chơi & phòng đấu
-const players = new Map(); // playerId -> { playerId, ws, roomId, playerNumber, disconnectTimer }
+const players = new Map(); // playerId -> { playerId, ws, roomId, playerNumber, captureOnlyOnOwnSide, disconnectTimer }
 const rooms = new Map();   // roomId -> { roomId, board, currentPlayer, p1Id, p2Id, captureOnlyOnOwnSide, isGameOver, winner, rematchVotes }
 let waitingPlayerId = null;
 
@@ -51,24 +51,34 @@ function cleanupRoom(roomId) {
 
 function handleFindMatch(player, captureOnlyOnOwnSide = true) {
     if (player.roomId) {
-        send(player.ws, { type: 'error', message: 'Bạn đang ở trong một phòng đấu.' });
+        const existingRoom = rooms.get(player.roomId);
+        send(player.ws, {
+            type: 'error',
+            code: 'already_in_room',
+            message: 'Bạn đang ở trong một phòng đấu.',
+            board: existingRoom ? existingRoom.board : null,
+            currentPlayer: existingRoom ? existingRoom.currentPlayer : 0
+        });
         return;
     }
 
-    // Nếu đã có người chờ (và vẫn còn online)
+    player.captureOnlyOnOwnSide = Boolean(captureOnlyOnOwnSide);
+
     if (waitingPlayerId && waitingPlayerId !== player.playerId) {
         const waitingPlayer = players.get(waitingPlayerId);
         if (waitingPlayer && waitingPlayer.ws && waitingPlayer.ws.readyState === WebSocket.OPEN && !waitingPlayer.roomId) {
             waitingPlayerId = null;
 
             const roomId = crypto.randomUUID().slice(0, 8);
+            // Thống nhất luật của cả phòng theo P1 và trả về cho cả 2 client đồng bộ
+            const roomCaptureRule = Boolean(waitingPlayer.captureOnlyOnOwnSide);
             const room = {
                 roomId,
                 board: createInitialBoard(4),
                 currentPlayer: 1,
                 p1Id: waitingPlayer.playerId,
                 p2Id: player.playerId,
-                captureOnlyOnOwnSide: Boolean(captureOnlyOnOwnSide),
+                captureOnlyOnOwnSide: roomCaptureRule,
                 isGameOver: false,
                 winner: null,
                 rematchVotes: new Set()
@@ -79,8 +89,6 @@ function handleFindMatch(player, captureOnlyOnOwnSide = true) {
             waitingPlayer.playerNumber = 1;
             player.roomId = roomId;
             player.playerNumber = 2;
-
-            console.log(`[MATCH] Phòng ${roomId} | P1: ${waitingPlayer.playerId.slice(0, 8)} vs P2: ${player.playerId.slice(0, 8)}`);
 
             sendToPlayer(room.p1Id, {
                 type: 'match_found',
@@ -103,25 +111,40 @@ function handleFindMatch(player, captureOnlyOnOwnSide = true) {
     }
 
     waitingPlayerId = player.playerId;
-    console.log(`[QUEUE] Player ${player.playerId.slice(0, 8)} đang tìm trận...`);
     send(player.ws, { type: 'waiting' });
 }
 
 function handleMakeMove(player, msg) {
     const room = rooms.get(player.roomId);
     if (!room || room.isGameOver) {
-        send(player.ws, { type: 'error', message: 'Phòng không tồn tại hoặc ván đấu đã kết thúc.' });
+        send(player.ws, {
+            type: 'error',
+            code: 'room_closed',
+            message: 'Phòng không tồn tại hoặc ván đấu đã kết thúc.'
+        });
         return;
     }
 
     if (room.currentPlayer !== player.playerNumber) {
-        send(player.ws, { type: 'error', message: 'Chưa tới lượt của bạn.' });
+        send(player.ws, {
+            type: 'error',
+            code: 'not_your_turn',
+            message: 'Chưa tới lượt của bạn.',
+            board: room.board,
+            currentPlayer: room.currentPlayer
+        });
         return;
     }
 
     const { pitIndex, stepDirection } = msg;
     if (!isValidMove(room.board, player.playerNumber, pitIndex, stepDirection)) {
-        send(player.ws, { type: 'error', message: 'Nước đi không hợp lệ.' });
+        send(player.ws, {
+            type: 'error',
+            code: 'invalid_move',
+            message: 'Nước đi không hợp lệ (đã đồng bộ lại bàn cờ).',
+            board: room.board,
+            currentPlayer: room.currentPlayer
+        });
         return;
     }
 
@@ -168,7 +191,8 @@ function handleRematch(player) {
         broadcastRoom(room, {
             type: 'rematch_start',
             board: room.board,
-            currentPlayer: room.currentPlayer
+            currentPlayer: room.currentPlayer,
+            captureOnlyOnOwnSide: room.captureOnlyOnOwnSide
         });
     } else {
         const oppId = getOpponentId(room, player.playerId);
@@ -190,8 +214,12 @@ function handleLeaveRoom(player) {
 function handleReconnect(newWs, msg) {
     const existing = players.get(msg.playerId);
     const room = rooms.get(msg.roomId);
-    if (!existing || !room) {
-        send(newWs, { type: 'error', message: 'Không tìm thấy phiên cũ để kết nối lại.' });
+    if (!existing || !room || existing.roomId !== msg.roomId) {
+        send(newWs, {
+            type: 'error',
+            code: 'session_expired',
+            message: 'Phiên đấu cũ đã hết hạn hoặc phòng đã đóng.'
+        });
         return null;
     }
 
@@ -208,6 +236,7 @@ function handleReconnect(newWs, msg) {
         playerNumber: existing.playerNumber,
         board: room.board,
         currentPlayer: room.currentPlayer,
+        captureOnlyOnOwnSide: room.captureOnlyOnOwnSide,
         isGameOver: room.isGameOver,
         winner: room.winner
     });
@@ -217,24 +246,19 @@ function handleReconnect(newWs, msg) {
     return existing;
 }
 
-wss.on('connection', (ws, req) => {
+wss.on('connection', (ws) => {
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
 
-    // Lấy IP thật của client (trên Render đọc qua header x-forwarded-for)
-    const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress;
-
-    // Cấp playerId mới mặc định
     let currentPlayer = {
         playerId: crypto.randomUUID(),
         ws,
         roomId: null,
         playerNumber: 0,
+        captureOnlyOnOwnSide: true,
         disconnectTimer: null
     };
     players.set(currentPlayer.playerId, currentPlayer);
-    console.log(`[CONNECT] Player ${currentPlayer.playerId.slice(0, 8)} | IP: ${ip} | Đang online: ${wss.clients.size}`);
-
     send(ws, { type: 'connected', playerId: currentPlayer.playerId });
 
     ws.on('message', (raw) => {
@@ -242,20 +266,22 @@ wss.on('connection', (ws, req) => {
         try {
             msg = JSON.parse(raw.toString());
         } catch {
-            send(ws, { type: 'error', message: 'JSON không hợp lệ.' });
+            send(ws, { type: 'error', code: 'bad_json', message: 'JSON không hợp lệ.' });
             return;
         }
 
         switch (msg.type) {
+            case 'ping':
+                send(ws, { type: 'pong', ts: msg.ts });
+                break;
+
             case 'reconnect': {
                 const restored = handleReconnect(ws, msg);
                 if (restored) {
-                    // Bỏ bản ghi playerId tạm vừa cấp lúc mới mở socket
                     if (currentPlayer.playerId !== restored.playerId) {
                         players.delete(currentPlayer.playerId);
                     }
                     currentPlayer = restored;
-                    console.log(`[RECONNECT] Player ${currentPlayer.playerId.slice(0, 8)} quay lại phòng ${currentPlayer.roomId}`);
                 }
                 break;
             }
@@ -263,10 +289,7 @@ wss.on('connection', (ws, req) => {
                 handleFindMatch(currentPlayer, msg.captureOnlyOnOwnSide);
                 break;
             case 'cancel_match':
-                if (waitingPlayerId === currentPlayer.playerId) {
-                    waitingPlayerId = null;
-                    console.log(`[CANCEL] Player ${currentPlayer.playerId.slice(0, 8)} hủy tìm trận`);
-                }
+                if (waitingPlayerId === currentPlayer.playerId) waitingPlayerId = null;
                 break;
             case 'make_move':
                 handleMakeMove(currentPlayer, msg);
@@ -278,15 +301,13 @@ wss.on('connection', (ws, req) => {
                 handleLeaveRoom(currentPlayer);
                 break;
             default:
-                send(ws, { type: 'error', message: `Không hỗ trợ loại gói tin: ${msg.type}` });
+                send(ws, { type: 'error', code: 'unknown_type', message: `Không hỗ trợ loại gói tin: ${msg.type}` });
         }
     });
 
     ws.on('close', () => {
-        if (currentPlayer.ws !== ws) return; // Đã thay bằng socket reconnect mới
+        if (currentPlayer.ws !== ws) return;
         if (waitingPlayerId === currentPlayer.playerId) waitingPlayerId = null;
-
-        console.log(`[DISCONNECT] Player ${currentPlayer.playerId.slice(0, 8)} | IP: ${ip} | Còn lại: ${wss.clients.size}`);
 
         const room = rooms.get(currentPlayer.roomId);
         if (!room) {
@@ -298,6 +319,10 @@ wss.on('connection', (ws, req) => {
         sendToPlayer(oppId, { type: 'opponent_status', status: 'reconnecting' });
 
         currentPlayer.disconnectTimer = setTimeout(() => {
+            if (!rooms.has(room.roomId)) {
+                players.delete(currentPlayer.playerId);
+                return;
+            }
             sendToPlayer(oppId, { type: 'opponent_status', status: 'left' });
             cleanupRoom(room.roomId);
             players.delete(currentPlayer.playerId);
@@ -305,7 +330,7 @@ wss.on('connection', (ws, req) => {
     });
 });
 
-// Ping định kỳ để phát hiện máy rớt mạng đột ngột
+// Ping định kỳ tầng WebSocket để phát hiện máy rớt mạng đột ngột
 const heartbeat = setInterval(() => {
     wss.clients.forEach((ws) => {
         if (!ws.isAlive) return ws.terminate();
