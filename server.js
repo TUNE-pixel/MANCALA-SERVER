@@ -1,4 +1,5 @@
-﻿const crypto = require('crypto');
+﻿const http = require('http');
+const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 const { createInitialBoard, isValidMove, applyMove } = require('./mancalaRules');
 
@@ -6,7 +7,12 @@ const PORT = process.env.PORT || 8080;
 const DISCONNECT_GRACE_MS = 20000;
 const HEARTBEAT_INTERVAL_MS = 15000;
 
-const wss = new WebSocketServer({ port: PORT });
+const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Mancala server is running');
+});
+
+const wss = new WebSocketServer({ server });
 
 // Quản lý phiên chơi & phòng đấu
 const players = new Map(); // playerId -> { playerId, ws, roomId, playerNumber, captureOnlyOnOwnSide, disconnectTimer }
@@ -228,8 +234,14 @@ function handleReconnect(newWs, msg) {
         existing.disconnectTimer = null;
     }
 
+    const oldWs = existing.ws;
     existing.ws = newWs;
     newWs.isAlive = true;
+
+    if (oldWs && oldWs !== newWs && oldWs.readyState !== WebSocket.CLOSED) {
+        try { oldWs.terminate(); } catch {}
+    }
+
     send(newWs, {
         type: 'reconnected',
         roomId: room.roomId,
@@ -249,6 +261,9 @@ function handleReconnect(newWs, msg) {
 wss.on('connection', (ws) => {
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
+    ws.on('error', (err) => {
+        console.warn('[WS Error]', err.message);
+    });
 
     let currentPlayer = {
         playerId: crypto.randomUUID(),
@@ -262,6 +277,8 @@ wss.on('connection', (ws) => {
     send(ws, { type: 'connected', playerId: currentPlayer.playerId });
 
     ws.on('message', (raw) => {
+        ws.isAlive = true;
+
         let msg;
         try {
             msg = JSON.parse(raw.toString());
@@ -278,6 +295,9 @@ wss.on('connection', (ws) => {
             case 'reconnect': {
                 const restored = handleReconnect(ws, msg);
                 if (restored) {
+                    if (waitingPlayerId === currentPlayer.playerId) {
+                        waitingPlayerId = null;
+                    }
                     if (currentPlayer.playerId !== restored.playerId) {
                         players.delete(currentPlayer.playerId);
                     }
@@ -341,4 +361,6 @@ const heartbeat = setInterval(() => {
 
 wss.on('close', () => clearInterval(heartbeat));
 
-console.log(`Mancala WebSocket Server đang chạy tại port ${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Mancala WebSocket Server đang chạy tại port ${PORT}`);
+});
